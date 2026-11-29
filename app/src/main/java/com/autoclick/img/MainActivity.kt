@@ -1,111 +1,108 @@
-package com.autoclick.img
+package com.example.imageclicker
 
 import android.Manifest
 import android.app.Activity
-import android.content.Context
+import android.app.AlertDialog
 import android.content.Intent
-import android.content.pm.PackageManager
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.text.InputType
 import android.widget.Button
+import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
-
-object BotState {
-    var targetBitmap: Bitmap? = null
-    var isRunning: Boolean = false
-}
+import java.io.File
 
 class MainActivity : Activity() {
-    private lateinit var statusText: TextView
+    private val dir get() = Presets.dir(this) // folder gambar milik preset aktif
+    private lateinit var info: TextView
 
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
+    override fun onCreate(b: Bundle?) {
+        super.onCreate(b)
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(48, 96, 48, 48) }
+        info = TextView(this).also { box.addView(it) }
+        fun btn(t: String, a: () -> Unit) = box.addView(Button(this).apply { text = t; setOnClickListener { a(); refresh() } })
 
-        if (Build.VERSION.SDK_INT >= 33 &&
-            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) {
-            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 100)
-        }
+        btn("1. Aktifkan Accessibility") { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+        btn("2. Tambah gambar tombol (ke preset aktif)") { pick() }
+        btn("3. Mulai") { start() }
+        btn("Berhenti") { ClickService.instance?.stopScan() }
+        btn("Pilih preset") { choosePreset() }
+        btn("Preset baru") { newPreset() }
+        btn("Hapus preset ini") { removePreset() }
+        btn("Hapus semua gambar di preset ini") { dir.listFiles()?.forEach { it.delete() } }
+        setContentView(ScrollView(this).apply { addView(box) })
 
-        statusText = TextView(this).apply {
-            text = "Status: Belum ada gambar target"
-            textSize = 16f
-            setPadding(0, 0, 0, 32)
-        }
-
-        val btnPickImage = Button(this).apply {
-            text = "1. Pilih Gambar Tombol Target"
-            setOnClickListener {
-                val intent = Intent(Intent.ACTION_GET_CONTENT).apply { type = "image/*" }
-                startActivityForResult(intent, 101)
-            }
-        }
-
-        val btnAccessibility = Button(this).apply {
-            text = "2. Aktifkan Izin Aksesibilitas"
-            setOnClickListener {
-                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-            }
-        }
-
-        val btnToggle = Button(this).apply {
-            text = "3. Mulai / Stop Auto Click"
-            setOnClickListener {
-                val service = AutoClickService.instance
-                if (BotState.isRunning) {
-                    service?.stopBot()
-                    updateStatus("Status: Berhenti")
-                    return@setOnClickListener
-                }
-                if (BotState.targetBitmap == null) {
-                    Toast.makeText(this@MainActivity, "Pilih gambar target dulu!", Toast.LENGTH_SHORT).show()
-                    return@setOnClickListener
-                }
-                if (service == null) {
-                    Toast.makeText(this@MainActivity, "Aktifkan Aksesibilitas dulu!", Toast.LENGTH_SHORT).show()
-                    return@setOnClickListener
-                }
-                val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-                startActivityForResult(mpm.createScreenCaptureIntent(), 102)
-            }
-        }
-
-        val layout = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(48, 64, 48, 48)
-            addView(statusText)
-            addView(btnPickImage)
-            addView(btnAccessibility)
-            addView(btnToggle)
-        }
-        setContentView(layout)
+        if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 0)
+        handleExtras(intent)
     }
 
-    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == 101 && resultCode == RESULT_OK && data?.data != null) {
-            contentResolver.openInputStream(data.data!!)?.use { stream ->
-                val raw = BitmapFactory.decodeStream(stream)
-                BotState.targetBitmap = raw?.copy(Bitmap.Config.ARGB_8888, false)
-                raw?.recycle()
-                val bmp = BotState.targetBitmap
-                if (bmp != null) {
-                    updateStatus("Target siap (${bmp.width}x${bmp.height} px)")
-                }
-            }
-        } else if (requestCode == 102 && resultCode == RESULT_OK && data != null) {
-            AutoClickService.instance?.startBot(resultCode, data)
-            updateStatus("Status: Berjalan memindai layar...")
-        }
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleExtras(intent)
     }
 
-    private fun updateStatus(msg: String) {
-        statusText.text = msg
+    // dipicu tombol mengambang
+    private fun handleExtras(i: Intent) {
+        if (i.getBooleanExtra("add", false)) pick()
+    }
+
+    private fun pick() = startActivityForResult(Intent(Intent.ACTION_GET_CONTENT).setType("image/*"), 2)
+
+    override fun onResume() { super.onResume(); ClickService.instance?.showOverlay(); refresh() }
+
+    private fun refresh() {
+        info.text = "Accessibility: ${if (ClickService.instance != null) "aktif" else "mati"}\n" +
+            "Preset aktif: ${Presets.active(this)}\n" +
+            "Gambar tombol: ${dir.listFiles()?.size ?: 0}"
+    }
+
+    // ---- Preset ----
+
+    private fun choosePreset() {
+        val names = Presets.names(this).toTypedArray()
+        AlertDialog.Builder(this).setTitle("Pilih preset")
+            .setSingleChoiceItems(names, names.indexOf(Presets.active(this))) { d, i ->
+                Presets.setActive(this, names[i]); d.dismiss(); refresh()
+            }.show()
+    }
+
+    private fun newPreset() {
+        val et = EditText(this).apply { hint = "Nama preset"; inputType = InputType.TYPE_CLASS_TEXT; setSingleLine() }
+        AlertDialog.Builder(this).setTitle("Preset baru").setView(et)
+            .setPositiveButton("Buat") { _, _ ->
+                if (Presets.create(this, et.text.toString()) == null) toast("Nama tidak valid")
+                refresh()
+            }
+            .setNegativeButton("Batal", null).show()
+    }
+
+    private fun removePreset() {
+        val a = Presets.active(this)
+        AlertDialog.Builder(this).setTitle("Hapus preset \"$a\"?")
+            .setMessage("Semua gambar di dalamnya ikut terhapus.")
+            .setPositiveButton("Hapus") { _, _ -> Presets.delete(this, a); refresh() }
+            .setNegativeButton("Batal", null).show()
+    }
+
+    private fun start() {
+        val svc = ClickService.instance ?: return toast("Aktifkan Accessibility dulu")
+        if (dir.listFiles().isNullOrEmpty()) return toast("Preset ini belum punya gambar")
+        svc.startScan()
+        moveTaskToBack(true) // kembali ke aplikasi sebelumnya
+    }
+
+    private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
+
+    @Deprecated("pakai API lama agar tanpa dependensi AndroidX")
+    override fun onActivityResult(req: Int, res: Int, data: Intent?) {
+        if (res != RESULT_OK || data == null) return
+        if (req == 2) contentResolver.openInputStream(data.data!!)!!.use { i ->
+            File(dir, "${System.currentTimeMillis()}.png").outputStream().use { i.copyTo(it) }
+        }
+        refresh()
     }
 }
