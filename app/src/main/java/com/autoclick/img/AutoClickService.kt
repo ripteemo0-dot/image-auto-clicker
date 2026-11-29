@@ -1,211 +1,272 @@
-package com.autoclick.img
+package com.example.imageclicker
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityService.ScreenshotResult
+import android.accessibilityservice.AccessibilityService.TakeScreenshotCallback
 import android.accessibilityservice.GestureDescription
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
-import android.content.Context
 import android.content.Intent
-import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
+import android.graphics.Color
 import android.graphics.Path
 import android.graphics.PixelFormat
-import android.graphics.PointF
-import android.hardware.display.DisplayManager
-import android.hardware.display.VirtualDisplay
-import android.media.ImageReader
-import android.media.projection.MediaProjection
-import android.media.projection.MediaProjectionManager
-import android.os.Build
-import android.util.DisplayMetrics
+import android.graphics.drawable.GradientDrawable
+import android.view.ContextThemeWrapper
+import android.view.Display
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
+import android.view.animation.OvershootInterpolator
+import android.widget.LinearLayout
+import android.widget.TextView
+import org.opencv.android.OpenCVLoader
+import org.opencv.android.Utils
+import org.opencv.core.Core
+import org.opencv.core.Mat
+import org.opencv.imgcodecs.Imgcodecs
+import org.opencv.imgproc.Imgproc
+import java.io.File
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 
-class AutoClickService : AccessibilityService() {
+class ClickService : AccessibilityService() {
+    private var root: View? = null
+    private var bubble: TextView? = null
+    private var toggleBtn: TextView? = null
+    private var toggleRunning: Boolean? = null
+    private val exec = Executors.newSingleThreadScheduledExecutor()
+    private var job: ScheduledFuture<*>? = null
+    @Volatile private var busy = false
+    @Volatile private var lastClick = 0L
+    private var lastNote = 0L
 
-    companion object {
-        var instance: AutoClickService? = null
+    override fun onServiceConnected() { instance = this; OpenCVLoader.initLocal(); showOverlay() }
+
+    override fun onUnbind(intent: Intent?): Boolean {
+        instance = null
+        stopScan()
+        hideOverlay()
+        return super.onUnbind(intent)
     }
 
-    private var projection: MediaProjection? = null
-    private var virtualDisplay: VirtualDisplay? = null
-    private var imageReader: ImageReader? = null
-    private var workerThread: Thread? = null
-
-    override fun onServiceConnected() {
-        super.onServiceConnected()
-        instance = this
-    }
-
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+    override fun onDestroy() { exec.shutdownNow(); super.onDestroy() }
+    override fun onAccessibilityEvent(e: AccessibilityEvent?) {}
     override fun onInterrupt() {}
 
-    override fun onDestroy() {
-        stopBot()
-        instance = null
-        super.onDestroy()
+    // ---- Pemindaian: tangkap layar lewat Accessibility, tanpa dialog "mulai merekam" ----
+
+    fun startScan() {
+        if (job != null) return
+        getSystemService(NotificationManager::class.java)
+            .createNotificationChannel(NotificationChannel("scan", "Auto klik", NotificationManager.IMPORTANCE_LOW))
+        job = exec.scheduleWithFixedDelay({ shot() }, 0, 500, TimeUnit.MILLISECONDS)
+        paintBubble()
     }
 
-    fun startBot(resultCode: Int, data: Intent) {
-        stopBot()
-        startForegroundNotification()
+    fun stopScan() {
+        job?.cancel(false); job = null
+        getSystemService(NotificationManager::class.java).cancel(1)
+        paintBubble()
+    }
 
-        val (width, height, density) = getScreenMetrics()
-        val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        projection = mpm.getMediaProjection(resultCode, data)
-
-        imageReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
-        virtualDisplay = projection?.createVirtualDisplay(
-            "AutoClickCapture",
-            width, height, density,
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            imageReader?.surface, null, null
-        )
-
-        BotState.isRunning = true
-        workerThread = Thread {
-            while (BotState.isRunning) {
-                try {
-                    val target = BotState.targetBitmap
-                    val image = imageReader?.acquireLatestImage()
-                    if (image != null && target != null) {
-                        var screenBmp: Bitmap? = null
-                        try {
-                            val plane = image.planes[0]
-                            val rowPadding = plane.rowStride - plane.pixelStride * width
-                            val padded = Bitmap.createBitmap(
-                                width + rowPadding / plane.pixelStride,
-                                height,
-                                Bitmap.Config.ARGB_8888
-                            )
-                            padded.copyPixelsFromBuffer(plane.buffer)
-                            screenBmp = Bitmap.createBitmap(padded, 0, 0, width, height)
-                            padded.recycle()
-
-                            val match = findTemplate(screenBmp, target, threshold = 0.88f)
-                            if (match != null) {
-                                performTap(match.x, match.y)
-                                Thread.sleep(1000) // jeda setelah klik agar tidak double-tap
-                            }
-                        } finally {
-                            screenBmp?.recycle()
-                            image.close()
-                        }
+    private fun shot() {
+        try {
+            if (busy || System.currentTimeMillis() - lastClick < 2000) return // jeda agar tidak spam klik
+            busy = true
+            takeScreenshot(Display.DEFAULT_DISPLAY, exec, object : TakeScreenshotCallback {
+                override fun onSuccess(r: ScreenshotResult) {
+                    val hb = r.hardwareBuffer
+                    try {
+                        val hw = Bitmap.wrapHardwareBuffer(hb, r.colorSpace) ?: return
+                        val bmp = hw.copy(Bitmap.Config.ARGB_8888, false)
+                        hw.recycle()
+                        try { match(bmp) } finally { bmp.recycle() }
+                    } catch (e: Exception) {
+                        note("Error: ${e.message}")
+                    } finally {
+                        hb.close(); busy = false
                     }
-                    Thread.sleep(500)
-                } catch (_: InterruptedException) {
-                    break
-                } catch (_: Exception) {
                 }
-            }
-        }.apply { start() }
-    }
-
-    fun stopBot() {
-        BotState.isRunning = false
-        workerThread?.interrupt()
-        workerThread = null
-        virtualDisplay?.release()
-        virtualDisplay = null
-        imageReader?.close()
-        imageReader = null
-        projection?.stop()
-        projection = null
-        stopForeground(STOP_FOREGROUND_REMOVE)
-    }
-
-    // Pencocokan piksel cepat dengan early-exit (tanpa butuh OpenCV)
-    private fun findTemplate(screen: Bitmap, target: Bitmap, threshold: Float): PointF? {
-        val sw = screen.width
-        val sh = screen.height
-        val tw = target.width
-        val th = target.height
-        if (tw > sw || th > sh) return null
-
-        val screenPixels = IntArray(sw * sh)
-        val targetPixels = IntArray(tw * th)
-        screen.getPixels(screenPixels, 0, sw, 0, 0, sw, sh)
-        target.getPixels(targetPixels, 0, tw, 0, 0, tw, th)
-
-        val step = 3
-        val sampleCount = ((tw + step - 1) / step) * ((th + step - 1) / step)
-        val maxMisses = ((1f - threshold) * sampleCount).toInt()
-        val colorTolerance = 30
-
-        for (sy in 0..(sh - th) step 4) {
-            for (sx in 0..(sw - tw) step 4) {
-                var misses = 0
-                var failed = false
-                var ty = 0
-                while (ty < th) {
-                    val sRowOffset = (sy + ty) * sw + sx
-                    val tRowOffset = ty * tw
-                    var tx = 0
-                    while (tx < tw) {
-                        val c1 = screenPixels[sRowOffset + tx]
-                        val c2 = targetPixels[tRowOffset + tx]
-                        val diff = abs(((c1 shr 16) and 0xFF) - ((c2 shr 16) and 0xFF)) +
-                                   abs(((c1 shr 8) and 0xFF) - ((c2 shr 8) and 0xFF)) +
-                                   abs((c1 and 0xFF) - (c2 and 0xFF))
-                        if (diff > colorTolerance * 3) {
-                            misses++
-                            if (misses > maxMisses) {
-                                failed = true
-                                break
-                            }
-                        }
-                        tx += step
-                    }
-                    if (failed) break
-                    ty += step
-                }
-                if (!failed) {
-                    return PointF(sx + tw / 2f, sy + th / 2f)
-                }
-            }
+                override fun onFailure(code: Int) { busy = false }
+            })
+        } catch (e: Exception) {
+            busy = false // jangan sampai jadwal berhenti karena satu error
         }
-        return null
     }
 
-    private fun performTap(x: Float, y: Float) {
+    private fun match(bmp: Bitmap) {
+        val rgba = Mat()
+        Utils.bitmapToMat(bmp, rgba)
+        val gray = Mat()
+        Imgproc.cvtColor(rgba, gray, Imgproc.COLOR_RGBA2GRAY)
+        rgba.release()
+        try {
+            val w = gray.cols(); val h = gray.rows()
+            var best = -1.0; var skipped = 0
+            // shortcut: template dibaca ulang tiap scan, ganti cache jika daftar gambar banyak
+            for (f in Presets.dir(this).listFiles().orEmpty()) {
+                val t = Imgcodecs.imread(f.path, Imgcodecs.IMREAD_GRAYSCALE)
+                if (t.empty() || t.cols() > w || t.rows() > h) { t.release(); skipped++; continue }
+                val r = Mat()
+                Imgproc.matchTemplate(gray, t, r, Imgproc.TM_CCOEFF_NORMED)
+                val mm = Core.minMaxLoc(r)
+                best = maxOf(best, mm.maxVal)
+                val hit = mm.maxVal >= THRESHOLD
+                if (hit) {
+                    tap((mm.maxLoc.x + t.cols() / 2).toFloat(), (mm.maxLoc.y + t.rows() / 2).toFloat())
+                    lastClick = System.currentTimeMillis()
+                }
+                r.release(); t.release()
+                if (hit) break
+            }
+            val now = System.currentTimeMillis()
+            if (now - lastNote > 1000) {
+                lastNote = now
+                note("[${Presets.active(this)}] Layar ${w}x$h | skor terbaik ${"%.2f".format(best)} (butuh ≥ $THRESHOLD)" +
+                    if (skipped > 0) " | $skipped gambar dilewati (lebih besar dari layar)" else "")
+            }
+        } finally {
+            gray.release()
+        }
+    }
+
+    // Skor kecocokan ditampilkan di notifikasi supaya mudah disetel
+    private fun note(text: String) {
+        if (job == null) return
+        val n = Notification.Builder(this, "scan")
+            .setContentTitle("Image Clicker aktif").setContentText(text)
+            .setStyle(Notification.BigTextStyle().bigText(text))
+            .setSmallIcon(android.R.drawable.ic_menu_search).setOngoing(true).build()
+        getSystemService(NotificationManager::class.java).notify(1, n)
+    }
+
+    fun tap(x: Float, y: Float) {
         val path = Path().apply { moveTo(x, y) }
-        val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, 0, 50))
-            .build()
-        dispatchGesture(gesture, null, null)
+        val stroke = GestureDescription.StrokeDescription(path, 0, 50)
+        dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
     }
 
-    private fun startForegroundNotification() {
-        val channelId = "autoclick_channel"
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.createNotificationChannel(
-            NotificationChannel(channelId, "Auto Click Service", NotificationManager.IMPORTANCE_LOW)
+    // ---- Tombol mengambang ----
+
+    // Bulatan hijau = sedang memindai, biru = berhenti
+    private fun paintBubble() {
+        bubble?.background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(Color.parseColor(if (job != null) "#CC2E7D32" else "#CC3F51B5"))
+        }
+        paintToggle()
+    }
+
+    // Tombol tunggal: ▶ biru (Mulai) <-> ■ merah (Berhenti), berganti dengan animasi putar + skala
+    private fun paintToggle() {
+        val t = toggleBtn ?: return
+        val running = job != null
+        if (toggleRunning == running) return
+        val first = toggleRunning == null
+        toggleRunning = running
+        fun apply() {
+            val r = job != null
+            t.text = if (r) "■" else "▶"
+            t.setTextColor(Color.parseColor(if (r) "#F44336" else "#2196F3"))
+        }
+        if (first) { apply(); return }
+        t.animate().scaleX(0f).scaleY(0f).rotation(90f).alpha(0f).setDuration(120).withEndAction {
+            apply()
+            t.rotation = -90f
+            t.animate().scaleX(1f).scaleY(1f).rotation(0f).alpha(1f)
+                .setDuration(180).setInterpolator(OvershootInterpolator()).start()
+        }.start()
+    }
+
+    fun hideOverlay() {
+        root?.let { try { getSystemService(WindowManager::class.java).removeView(it) } catch (_: Exception) {} }
+        root = null
+        toggleBtn = null
+    }
+
+    // TYPE_ACCESSIBILITY_OVERLAY tidak butuh izin "tampil di atas aplikasi lain"
+    fun showOverlay() {
+        if (root != null) return
+        val ctx = ContextThemeWrapper(this, android.R.style.Theme_DeviceDefault)
+        val wm = getSystemService(WindowManager::class.java)
+        val d = resources.displayMetrics.density
+        val size = (44 * d).toInt()
+        toggleRunning = null
+
+        fun open(extra: String? = null) = startActivity(
+            Intent(this, MainActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                .apply { extra?.let { putExtra(it, true) } }
         )
-        val notif = Notification.Builder(this, channelId)
-            .setContentTitle("Image Auto Clicker Aktif")
-            .setContentText("Memindai tombol target di layar...")
-            .setSmallIcon(android.R.drawable.ic_menu_mylocation)
-            .build()
 
-        if (Build.VERSION.SDK_INT >= 29) {
-            startForeground(1, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
-        } else {
-            startForeground(1, notif)
+        val panel = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            background = GradientDrawable().apply { setColor(Color.parseColor("#CC333333")); cornerRadius = 12 * d }
         }
+        fun item(symbol: String, color: String, action: () -> Unit) {
+            panel.addView(TextView(ctx).apply {
+                text = symbol; textSize = 22f; gravity = Gravity.CENTER
+                setTextColor(Color.parseColor(color))
+                setOnClickListener { panel.visibility = View.GONE; action() }
+            }, LinearLayout.LayoutParams(size, size))
+        }
+        // satu tombol Mulai/Berhenti; panel tetap terbuka supaya animasinya terlihat
+        val tg = TextView(ctx).apply {
+            textSize = 22f; gravity = Gravity.CENTER
+            setOnClickListener { if (job != null) stopScan() else startScan() }
+        }
+        panel.addView(tg, LinearLayout.LayoutParams(size, size))
+        toggleBtn = tg
+        paintToggle()
+        item("＋", "#4CAF50") { open("add") }                       // tambah gambar tombol
+        item("⚙", "#FFC107") { open() }                            // buka aplikasi
+        item("✕", "#BDBDBD") { stopScan(); hideOverlay() }         // tutup tombol
+
+        val b = TextView(ctx).apply { text = "⚡"; textSize = 22f; gravity = Gravity.CENTER }
+        bubble = b
+        paintBubble()
+        val box = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(b, LinearLayout.LayoutParams(size, size))
+            addView(panel, LinearLayout.LayoutParams(size, LinearLayout.LayoutParams.WRAP_CONTENT))
+        }
+
+        val lp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            PixelFormat.TRANSLUCENT
+        ).apply { gravity = Gravity.TOP or Gravity.START; x = 0; y = 300 }
+
+        var sx = 0; var sy = 0; var tx = 0f; var ty = 0f; var moved = false
+        b.setOnTouchListener { _, e ->
+            when (e.action) {
+                MotionEvent.ACTION_DOWN -> { sx = lp.x; sy = lp.y; tx = e.rawX; ty = e.rawY; moved = false }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = (e.rawX - tx).toInt(); val dy = (e.rawY - ty).toInt()
+                    if (abs(dx) > 10 || abs(dy) > 10) moved = true
+                    if (moved) { lp.x = sx + dx; lp.y = sy + dy; wm.updateViewLayout(box, lp) }
+                }
+                MotionEvent.ACTION_UP -> if (!moved) {
+                    panel.visibility = if (panel.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+                }
+            }
+            true
+        }
+
+        wm.addView(box, lp)
+        root = box
     }
 
-    private fun getScreenMetrics(): Triple<Int, Int, Int> {
-        val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        return if (Build.VERSION.SDK_INT >= 30) {
-            val bounds = wm.currentWindowMetrics.bounds
-            Triple(bounds.width(), bounds.height(), resources.displayMetrics.densityDpi)
-        } else {
-            val dm = DisplayMetrics()
-            @Suppress("DEPRECATION")
-            wm.defaultDisplay.getRealMetrics(dm)
-            Triple(dm.widthPixels, dm.heightPixels, dm.densityDpi)
-        }
+    companion object {
+        @Volatile var instance: ClickService? = null
+        const val THRESHOLD = 0.80
     }
 }
